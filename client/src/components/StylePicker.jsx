@@ -21,13 +21,14 @@ export default function StylePicker({ styles, value, onChange, disabled = false 
               selected
                 ? 'border-brand-600 ring-2 ring-brand-500/20'
                 : 'border-transparent hover:border-slate-200'
-            } ${disabled ? 'opacity-60 cursor-not-allowed' : ''}`}
+            } ${disabled || s.available === false ? 'opacity-60 cursor-not-allowed' : ''}`}
           >
             <input
               type="radio"
               name="style"
               value={s.id}
               checked={selected}
+              disabled={disabled || s.available === false}
               onChange={() => onChange(s.id)}
               className="sr-only"
             />
@@ -43,6 +44,7 @@ export default function StylePicker({ styles, value, onChange, disabled = false 
               )}
             </div>
             <p className="mt-2 text-sm text-slate-600 leading-snug">{s.description}</p>
+            {s.available === false && <p className="mt-2 text-xs text-rose-700">Unavailable on this server</p>}
           </label>
         );
       })}

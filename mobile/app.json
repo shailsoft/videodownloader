@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "VidGrab",
+    "slug": "vidgrab",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.shailsoft.vidgrab"
+    },
+    "android": {
+      "package": "com.shailsoft.vidgrab",
+      "adaptiveIcon": {
+        "backgroundColor": "#225AEB"
+      }
+    },
+    "plugins": [
+      "expo-sharing",
+      "expo-status-bar"
+    ]
+  }
+}

@@ -28,6 +28,28 @@
   .badge {
     @apply inline-flex items-center gap-1 rounded-full bg-brand-50 px-2.5 py-0.5 text-xs font-medium text-brand-700;
   }
+
+  .editor-btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[.055]
+           px-3.5 py-2.5 text-sm font-semibold text-slate-200 transition hover:border-white/20
+           hover:bg-white/[.09] disabled:cursor-not-allowed disabled:opacity-35;
+  }
+  .editor-btn-primary {
+    @apply border-violet-400/20 bg-violet-600 text-white shadow-lg shadow-violet-950/30 hover:bg-violet-500;
+  }
+  .editor-icon-btn {
+    @apply inline-flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-400
+           transition hover:bg-white/[.06] hover:text-white disabled:cursor-not-allowed disabled:opacity-30;
+  }
+  .editor-section-title { @apply mb-3 text-xs font-bold uppercase tracking-[.16em] text-slate-500; }
+  .editor-choice {
+    @apply flex flex-col items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[.025]
+           p-4 text-xs font-medium text-slate-400 transition hover:border-white/20 hover:text-white;
+  }
+  .editor-choice-active { @apply border-violet-400 bg-violet-500/10 text-violet-200; }
+  .editor-range {
+    @apply h-1.5 w-full cursor-pointer appearance-none rounded-full bg-slate-700 accent-violet-500;
+  }
 }
 
 /* Skeleton shimmer */

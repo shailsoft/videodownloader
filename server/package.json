@@ -5,6 +5,12 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
+    "prepare:animation": "node scripts/installAnimation.js",
+    "prestart": "npm run prepare:animation",
+    "predev": "npm run prepare:animation",
+    "test:animation": "node --test test/animation.test.js",
+    "test:hd": "node --test test/hdAnimation.test.js",
+    "prepare:ytdlp": "node scripts/installYtdlp.js",
     "start": "node src/server.js",
     "dev": "nodemon src/server.js"
   },
@@ -15,9 +21,11 @@
     "express": "^4.21.0",
     "express-rate-limit": "^7.4.1",
     "ffmpeg-static": "^5.2.0",
+    "ffprobe-static": "3.1.0",
     "helmet": "^8.0.0",
     "morgan": "^1.10.0",
-    "multer": "^1.4.5-lts.1"
+    "multer": "2.4.0",
+    "onnxruntime-node": "1.22.0"
   },
   "devDependencies": {
     "nodemon": "^3.1.7"

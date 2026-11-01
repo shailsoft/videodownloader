@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HttpError } from "../middleware/errorHandler.js";
@@ -20,6 +20,9 @@ export async function initYtdlp() {
   const ff = await resolveFfmpeg();
   FFMPEG = ff.path;
   FFMPEG_AVAILABLE = ff.available;
+  if (!FFMPEG_AVAILABLE) {
+    throw new Error("ffmpeg is unavailable; reinstall server dependencies so ffmpeg-static is present");
+  }
   configureStylize({ ffmpegPath: FFMPEG, ffmpegAvailable: FFMPEG_AVAILABLE });
 
   // ── Cookie resolution (priority order) ──────────────────────────────────────
@@ -86,6 +89,22 @@ function cookieArgs() {
   return [];
 }
 
+function baseYtdlpArgs() {
+  return [
+    "--ignore-config",
+    "--no-playlist",
+    "--no-warnings",
+    "--no-progress",
+    "--socket-timeout", "20",
+    "--retries", "3",
+    "--fragment-retries", "3",
+    // yt-dlp only enables Deno by default. The app already ships with Node,
+    // so explicitly use the current executable for YouTube's JS challenges.
+    "--js-runtimes", `node:${process.execPath}`,
+    ...cookieArgs(),
+  ];
+}
+
 function hasCookiesConfigured() {
   return Boolean(cookieArgs().length);
 }
@@ -97,9 +116,9 @@ function isCookieAuthError(stderr) {
 function ytDlpFailureMessage(code, stderr, fallbackLength = 500) {
   if (isCookieAuthError(stderr)) {
     if (hasCookiesConfigured()) {
-      return "YouTube rejected the configured cookies. Export a fresh cookies.txt from a recently logged-in browser session, update the Render Secret File named cookies.txt, then redeploy the API service.";
+      return "The provider rejected the configured cookies. Replace them with a fresh Netscape-format cookies file and restart the service.";
     }
-    return "YouTube blocked this cloud server and requires browser cookies. In Render, open the API service, add a Secret File named cookies.txt with Netscape-format YouTube cookies, then redeploy.";
+    return "The provider rejected this server's anonymous request. Public videos normally need no configuration, but this video or hosting IP requires optional account cookies.";
   }
   return `yt-dlp exited ${code}: ${stderr.trim().slice(-fallbackLength) || "unknown error"}`;
 }
@@ -109,9 +128,7 @@ export async function downloadToFile(url, outputPath) {
   url = validateUrl(url);
   return new Promise((resolve, reject) => {
     const args = [
-      "--no-playlist",
-      "--no-warnings",
-      ...cookieArgs(),
+      ...baseYtdlpArgs(),
       "-f",
       FFMPEG_AVAILABLE ? "bv*+ba/b" : "best[ext=mp4]/best",
     ];
@@ -121,6 +138,7 @@ export async function downloadToFile(url, outputPath) {
 
     const child = spawn(YTDLP, args, { windowsHide: true });
     let stderr = "";
+    child.stdout.resume();
     child.stderr.on("data", (c) => {
       stderr += c.toString();
     });
@@ -193,6 +211,42 @@ function runYtdlp(args) {
   });
 }
 
+function runYtdlpToFile(args, directory) {
+  const outputTemplate = join(directory, "download.%(ext)s");
+  return new Promise((resolve, reject) => {
+    const child = spawn(YTDLP, [...args, "-o", outputTemplate], { windowsHide: true });
+    let stderr = "";
+    let spawnError = null;
+    child.stdout.resume();
+    child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+    child.on("error", (err) => {
+      spawnError = err;
+    });
+    child.on("close", (code) => {
+      if (spawnError) {
+        reject(new HttpError(500, `Failed to spawn yt-dlp: ${spawnError.message}`));
+        return;
+      }
+      if (code !== 0) {
+        reject(new HttpError(502, ytDlpFailureMessage(code, stderr, 500)));
+        return;
+      }
+      let file;
+      try {
+        file = readdirSync(directory).find((name) => !name.endsWith(".part") && !name.endsWith(".ytdl"));
+      } catch (err) {
+        reject(new HttpError(500, `Unable to read the completed download: ${err.message}`));
+        return;
+      }
+      if (!file) {
+        reject(new HttpError(502, "yt-dlp completed without producing a downloadable file"));
+        return;
+      }
+      resolve(join(directory, file));
+    });
+  });
+}
+
 const WATERMARK_REMOVABLE_HOSTS = ["tiktok.com", "douyin.com"];
 
 function isWatermarkRemovable(url) {
@@ -241,9 +295,7 @@ export async function fetchInfo(rawUrl) {
   const url = validateUrl(rawUrl);
   const stdout = await runYtdlp([
     "-J",
-    "--no-playlist",
-    "--no-warnings",
-    ...cookieArgs(),
+    ...baseYtdlpArgs(),
     url,
   ]);
 
@@ -277,10 +329,7 @@ export async function fetchInfo(rawUrl) {
   };
 }
 
-export function streamDownload(
-  { url, formatId, quality, audio, removeWatermark },
-  res,
-) {
+export async function prepareDownload({ url, formatId, quality, audio, removeWatermark, maxBytes, maxDurationSeconds, directory: targetDirectory }) {
   url = validateUrl(url);
 
   if (audio && !FFMPEG_AVAILABLE) {
@@ -290,7 +339,9 @@ export function streamDownload(
     );
   }
 
-  const args = ["--no-playlist", "--no-warnings", ...cookieArgs()];
+  const args = [...baseYtdlpArgs()];
+  if (maxBytes) args.push('--max-filesize', String(maxBytes));
+  if (maxDurationSeconds) args.push('--match-filters', `duration <=? ${maxDurationSeconds} & !is_live`);
   if (FFMPEG_AVAILABLE) args.push("--ffmpeg-location", FFMPEG);
 
   let filename;
@@ -306,12 +357,9 @@ export function streamDownload(
       "--audio-format",
       "mp3",
       "--audio-quality",
-      bitrate,
-      "-o",
-      "-",
+      `${bitrate}K`,
     );
     filename = `audio-${Date.now()}.mp3`;
-    res.setHeader("Content-Type", "audio/mpeg");
   } else {
     const wantsNoWatermark = removeWatermark && isWatermarkRemovable(url);
     let selector;
@@ -320,49 +368,34 @@ export function streamDownload(
         "bv*[format_id^=play_addr]+ba/b[format_id^=play_addr]/bv*[format_id!*=download_addr]+ba/best";
     } else if (!FFMPEG_AVAILABLE) {
       selector = "best[ext=mp4]/best";
-    } else if (formatId) {
-      selector = `${formatId}+bestaudio/best`;
+    } else if (formatId && /^[\w.-]+$/.test(String(formatId))) {
+      selector = `${formatId}+bestaudio/${formatId}/best`;
     } else if (quality) {
-      selector = `bestvideo[height<=${parseInt(quality)}]+bestaudio/best`;
+      const maxHeight = Number.parseInt(quality, 10);
+      selector = Number.isFinite(maxHeight)
+        ? `bestvideo[height<=${maxHeight}]+bestaudio/best[height<=${maxHeight}]/best`
+        : "bestvideo+bestaudio/best";
     } else {
-      selector = "best";
+      selector = "bestvideo+bestaudio/best";
     }
     args.push("-f", selector);
-    if (FFMPEG_AVAILABLE) args.push("--merge-output-format", "mp4");
-    args.push("-o", "-");
+    if (FFMPEG_AVAILABLE) {
+      args.push("--merge-output-format", "mp4", "--remux-video", "mp4");
+    }
     filename = `video-${Date.now()}.mp4`;
-    res.setHeader("Content-Type", "video/mp4");
   }
 
   args.push(url);
-  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-  res.setHeader("Cache-Control", "no-store");
+  const directory = targetDirectory || mkdtempSync(join(tmpdir(), "vidgrab-download-"));
+  const cleanup = () => {
+    try { rmSync(directory, { recursive: true, force: true }); } catch { /* ignore cleanup failure */ }
+  };
 
-  const child = spawn(YTDLP, args, { windowsHide: true });
-  let stderr = "";
-
-  child.stdout.pipe(res);
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk.toString();
-  });
-
-  child.on("error", (err) => {
-    const msg =
-      err.code === "ENOENT"
-        ? `yt-dlp binary not found at "${YTDLP}".`
-        : `Failed to spawn yt-dlp: ${err.message}`;
-    if (!res.headersSent) res.status(500).json({ message: msg });
-    else res.end();
-  });
-
-  child.on("close", (code) => {
-    if (code !== 0 && !res.writableEnded) {
-      res.end();
-      console.error(`[yt-dlp] exit ${code}: ${stderr.trim().slice(-500)}`);
-    }
-  });
-
-  res.on("close", () => {
-    if (!child.killed) child.kill("SIGKILL");
-  });
+  try {
+    const path = await runYtdlpToFile(args, directory);
+    return { path, filename, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }

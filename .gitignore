@@ -1,0 +1,15 @@
+.DS_Store
+**/.DS_Store
+
+# Local dependencies and generated build output
+**/node_modules/
+**/dist/
+
+# Local environment and tool state
+**/.env
+**/.env.local
+**/.expo/
+
+# Generated runtime assets
+server/bin/
+server/models/*.onnx

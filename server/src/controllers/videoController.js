@@ -1,4 +1,4 @@
-import { fetchInfo, streamDownload } from '../services/ytdlpService.js';
+import { fetchInfo, prepareDownload } from '../services/ytdlpService.js';
 import { HttpError } from '../middleware/errorHandler.js';
 
 /** POST /api/video/info — body: { url } */
@@ -25,13 +25,26 @@ export async function downloadStream(req, res, next) {
     const { url, format, quality, audio, removeWatermark } = src;
     if (!url) throw new HttpError(400, 'url is required');
 
-    streamDownload({
+    const download = await prepareDownload({
       url,
       formatId: format || null,
       quality: quality || null,
       audio: audio === true || audio === 'true',
       removeWatermark: removeWatermark === true || removeWatermark === 'true',
-    }, res);
+    });
+
+    if (res.destroyed) {
+      download.cleanup();
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(download.path, download.filename, (err) => {
+      download.cleanup();
+      if (!err) return;
+      if (!res.headersSent) next(err);
+      else res.destroy(err);
+    });
   } catch (err) {
     next(err);
   }

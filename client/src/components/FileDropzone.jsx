@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { formatBytes } from '../utils/validators.js';
 
-const ACCEPT = 'video/mp4,video/quicktime,video/x-matroska,video/webm,video/x-msvideo,.mp4,.mov,.mkv,.webm,.avi,.m4v';
+const ACCEPT = 'video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v,.3gp,.mts,.m2ts,.mpeg,.mpg';
 const MAX_BYTES = 250 * 1024 * 1024;
 
 export default function FileDropzone({ value, onChange, disabled = false }) {
@@ -11,7 +11,7 @@ export default function FileDropzone({ value, onChange, disabled = false }) {
 
   const validate = (file) => {
     if (!file) return null;
-    if (!file.type.startsWith('video/') && !/\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(file.name)) {
+    if (!/\.(mp4|mov|mkv|webm|avi|m4v|3gp|mts|m2ts|mpeg|mpg)$/i.test(file.name)) {
       return 'Please choose a video file (mp4, mov, mkv, webm, avi).';
     }
     if (file.size > MAX_BYTES) return `File too large (max ${formatBytes(MAX_BYTES)}).`;
@@ -51,6 +51,7 @@ export default function FileDropzone({ value, onChange, disabled = false }) {
           ref={inputRef}
           type="file"
           accept={ACCEPT}
+          disabled={disabled}
           className="sr-only"
           onChange={(e) => handleFile(e.target.files?.[0])}
         />
@@ -69,6 +70,7 @@ export default function FileDropzone({ value, onChange, disabled = false }) {
       {value && !error && (
         <button
           type="button"
+          disabled={disabled}
           onClick={() => onChange(null)}
           className="mt-2 text-xs text-slate-500 hover:text-slate-700"
         >

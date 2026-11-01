@@ -5,15 +5,21 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import compression from 'compression';
 import rateLimit from 'express-rate-limit';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import videoRoutes from './routes/videoRoutes.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { initYtdlp } from './services/ytdlpService.js';
+import { shutdownStylize } from './services/stylizeService.js';
 
 const app = express();
 const DEFAULT_PORT = 5050;
 const PORT = Number.parseInt(process.env.PORT || `${DEFAULT_PORT}`, 10);
 const HOST = process.env.HOST || '0.0.0.0';
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const clientDist = process.env.CLIENT_DIST || join(__dirname, '..', '..', 'public');
 
 // ----- Security & infra middleware -----
 app.use(helmet({
@@ -35,9 +41,31 @@ const allowedOrigins = (process.env.CORS_ORIGIN || defaultAllowedOrigins.join(',
   .map((o) => o.trim())
   .filter(Boolean);
 
+function isAllowedOrigin(origin) {
+  if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    return true;
+  }
+
+  // Vite tries the next available port when 5173 is busy. Allow any loopback
+  // port during local development so the API continues to work on 5174, 5175,
+  // etc. Production remains restricted to CORS_ORIGIN above.
+  if (process.env.NODE_ENV !== 'production') {
+    try {
+      const { protocol, hostname } = new URL(origin);
+      const isHttp = protocol === 'http:' || protocol === 'https:';
+      const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+      return isHttp && isLoopback;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 app.use(cors({
   origin(origin, callback) {
-    if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+    if (isAllowedOrigin(origin)) {
       callback(null, true);
       return;
     }
@@ -56,12 +84,21 @@ app.use('/api/', rateLimit({
   legacyHeaders: false,
   // <video> elements issue many Range requests during playback — exempt
   // streaming endpoints so they don't trip the limiter.
-  skip: (req) => /\/api\/video\/(download|stylize\/[^/]+\/(preview|download))/.test(req.path),
+  skip: (req) => req.method === 'GET' && /^\/video\/stylize\/[^/]+(?:\/(preview|download))?$/.test(req.path),
 }));
 
 // ----- Routes -----
 app.get('/api/health', (_req, res) => res.json({ ok: true, uptime: process.uptime() }));
 app.use('/api/video', videoRoutes);
+
+// The production image contains the compiled React application. Serving it
+// from this process keeps browser requests and the API on one HTTPS origin.
+if (existsSync(join(clientDist, 'index.html'))) {
+  app.use(express.static(clientDist, { index: false, maxAge: '1h' }));
+  app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+    res.sendFile(join(clientDist, 'index.html'));
+  });
+}
 
 // ----- Error handlers (must be last) -----
 app.use(notFoundHandler);
@@ -69,8 +106,7 @@ app.use(errorHandler);
 
 // Bootstrap yt-dlp (and detect ffmpeg) BEFORE accepting requests.
 initYtdlp()
-  .catch((err) => console.error('[bootstrap] error:', err))
-  .finally(() => {
+  .then(() => {
     const server = app.listen(PORT, HOST, () => {
       // eslint-disable-next-line no-console
       console.log(`▶ VidGrab API listening on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
@@ -88,4 +124,16 @@ initYtdlp()
     server.requestTimeout = 0;          // no overall request timeout
     server.headersTimeout = 10 * 60_000;
     server.keepAliveTimeout = 10 * 60_000;
+    for (const signal of ['SIGINT', 'SIGTERM']) {
+      process.once(signal, async () => {
+        server.close();
+        await shutdownStylize();
+        server.closeAllConnections();
+        process.exit(0);
+      });
+    }
+  })
+  .catch((err) => {
+    console.error('[bootstrap] fatal:', err);
+    process.exitCode = 1;
   });

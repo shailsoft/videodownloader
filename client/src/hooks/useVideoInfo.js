@@ -20,7 +20,9 @@ export default function useVideoInfo() {
       setInfo(data);
     } catch (err) {
       // Surface the most useful message we can — backend, axios, or generic.
-      const message = err?.response?.data?.message || err?.message || 'Failed to fetch video info';
+      const message = err?.code === 'ECONNABORTED'
+        ? 'The video provider took too long to respond. Please try again; if it keeps happening, check the backend logs and provider cookies.'
+        : err?.response?.data?.message || err?.message || 'Failed to fetch video info';
       setError(message);
     } finally {
       setLoading(false);

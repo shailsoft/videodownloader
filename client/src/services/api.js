@@ -2,6 +2,7 @@ import axios from 'axios';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK === 'true';
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
+const VIDEO_INFO_TIMEOUT_MS = Number(import.meta.env.VITE_VIDEO_INFO_TIMEOUT_MS) || 120_000;
 
 const http = axios.create({
   baseURL: API_BASE,
@@ -39,7 +40,9 @@ export async function fetchVideoInfo(url) {
     if (!url.includes('http')) throw new Error('Invalid URL (mock)');
     return mockInfo;
   }
-  const { data } = await http.post('/video/info', { url });
+  // Provider metadata lookup may include upstream retries and can legitimately
+  // take longer than the default timeout used by lightweight API calls.
+  const { data } = await http.post('/video/info', { url }, { timeout: VIDEO_INFO_TIMEOUT_MS });
   return data;
 }
 
@@ -85,19 +88,11 @@ export async function fetchStyles() {
 /**
  * Submit either a file or a URL together with a style id.
  * `onUploadProgress` is forwarded to axios so the UI can show upload %.
- * Returns: { id, style, size, previewUrl, downloadUrl, expiresAt }
+ * Returns a 202 job descriptor; poll fetchStylizeJob until it completes.
  */
-export async function stylizeVideo({ file, url, style }, { onUploadProgress } = {}) {
+export async function stylizeVideo({ file, url, style, strength = 1 }, { onUploadProgress } = {}) {
   if (USE_MOCK) {
-    await sleep(file ? 1500 : 1200);
-    return {
-      id: 'mock-1234',
-      style,
-      size: 12_300_000,
-      previewUrl: 'https://download.samplelib.com/mp4/sample-5s.mp4',
-      downloadUrl: 'https://download.samplelib.com/mp4/sample-5s.mp4',
-      expiresAt: Date.now() + 30 * 60_000,
-    };
+    throw new Error('Animation needs the backend. Disable VITE_USE_MOCK to convert your video.');
   }
 
   let body, headers;
@@ -105,18 +100,44 @@ export async function stylizeVideo({ file, url, style }, { onUploadProgress } = 
     body = new FormData();
     body.append('video', file);
     body.append('style', style);
-    headers = { 'Content-Type': 'multipart/form-data' };
+    body.append('strength', String(strength));
   } else {
-    body = { url, style };
+    body = { url, style, strength };
     headers = { 'Content-Type': 'application/json' };
   }
 
   const { data } = await http.post('/video/stylize', body, {
     headers,
     onUploadProgress,
-    timeout: 0, // ffmpeg pass can take minutes — disable the default 30s timeout
+    timeout: 0, // Uploads can take time; conversion itself returns a job immediately.
   });
   return data;
+}
+
+export async function fetchStylizeJob(id, signal) {
+  const { data } = await http.get(`/video/stylize/${encodeURIComponent(id)}`, { signal });
+  return data;
+}
+
+export async function cancelStylizeJob(id) {
+  const { data } = await http.delete(`/video/stylize/${encodeURIComponent(id)}`);
+  return data;
+}
+
+export async function analyzeAnimationVideo(file, onUploadProgress) {
+  if (USE_MOCK) throw new Error('Video analysis requires the running backend.');
+  const form = new FormData(); form.append('video', file);
+  const { data } = await http.post('/video/stylize/analyze', form, { timeout: 0, onUploadProgress });
+  return data;
+}
+
+export async function renderAnalyzedVideo(analysisId, characterId, resolution, mode = 'retain') {
+  const { data } = await http.post('/video/stylize', { analysisId, characterId, resolution, mode, style: 'anime' });
+  return data;
+}
+
+export async function discardVideoAnalysis(id) {
+  await http.delete(`/video/stylize/analysis/${encodeURIComponent(id)}`);
 }
 
 /** Build absolute URL for the preview/download endpoints (handles mock mode). */

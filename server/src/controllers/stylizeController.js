@@ -3,14 +3,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import multer from 'multer';
-import { stylizeFile, listStyles, streamJobFile, STYLIZE_LIMITS } from '../services/stylizeService.js';
-import { downloadToFile } from '../services/ytdlpService.js';
+import { enqueueStylize, getJob, cancelJob, listStyles, streamJobFile, STYLIZE_LIMITS, getStylizeRuntime } from '../services/stylizeService.js';
+import { analyzeUpload, getAnalyzedInput, discardAnalysis } from '../services/videoAnalysis.js';
+import { validateUrl } from '../services/ytdlpService.js';
 import { HttpError } from '../middleware/errorHandler.js';
 
 const UPLOAD_DIR = join(tmpdir(), 'vidgrab-uploads');
 if (!existsSync(UPLOAD_DIR)) mkdirSync(UPLOAD_DIR, { recursive: true });
 
-const ALLOWED_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v']);
+const ALLOWED_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.3gp', '.mts', '.m2ts', '.mpeg', '.mpg']);
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
@@ -32,7 +33,7 @@ export const uploadVideo = multer({
 
 /** GET /api/video/stylize/styles — list available styles for the UI. */
 export function getStyles(_req, res) {
-  res.json({ styles: listStyles() });
+  res.json({ styles: listStyles(), limits: STYLIZE_LIMITS });
 }
 
 /**
@@ -42,38 +43,56 @@ export function getStyles(_req, res) {
  *   - application/json body { url, style }
  */
 export async function createStylizeJob(req, res, next) {
-  let inputPath = null;
-  let inputWasUploaded = false;
   try {
-    const style = (req.body?.style || '').trim();
+    const style = typeof req.body?.style === 'string' ? req.body.style.trim() : '';
     if (!style) throw new HttpError(400, 'style is required');
-
-    if (req.file) {
-      inputPath = req.file.path;
-      inputWasUploaded = true;
-    } else if (req.body?.url) {
-      const tempInput = join(UPLOAD_DIR, `${randomUUID()}.mp4`);
-      await downloadToFile(req.body.url, tempInput);
-      inputPath = tempInput;
-      inputWasUploaded = true;
-    } else {
+    if (!req.file && !req.body?.url && !req.body?.analysisId) {
       throw new HttpError(400, 'Provide either a `video` file upload or a `url` field');
     }
-
-    const job = await stylizeFile({
+    const analysisId = req.body?.analysisId;
+    const inputPath = analysisId ? getAnalyzedInput(analysisId) : req.file?.path;
+    const job = enqueueStylize({
       inputPath,
-      style,
-      originalName: req.file?.originalname || 'animated.mp4',
+      url: inputPath ? null : validateUrl(req.body.url),
+      style, strength: req.body?.strength === undefined ? 1 : Number(req.body.strength),
+      resolution: req.body?.resolution || 'sd', characterId: req.body?.characterId || 'protagonist', mode: req.body?.mode || 'retain',
     });
-    res.json(job);
+    if (analysisId) discardAnalysis(analysisId);
+    res.status(202).json(job);
   } catch (err) {
     next(err);
   } finally {
-    // The input file is no longer needed after the filter chain has run.
-    if (inputWasUploaded && inputPath && existsSync(inputPath)) {
-      try { unlinkSync(inputPath); } catch { /* ignore */ }
+    // Accepted jobs take ownership by moving the upload into their directory.
+    if (req.file?.path && existsSync(req.file.path)) {
+      try { unlinkSync(req.file.path); } catch { /* ignore */ }
     }
   }
+}
+
+export async function analyzeVideoUpload(req, res, next) {
+  try {
+    if (!req.file) throw new HttpError(400, 'Upload a video to analyze.');
+    const result = await analyzeUpload(req.file.path, getStylizeRuntime().ffmpegPath);
+    res.json(result);
+  } catch (error) { next(error); }
+  finally {
+    if (req.file?.path && existsSync(req.file.path)) unlinkSync(req.file.path);
+  }
+}
+
+export function deleteVideoAnalysis(req, res) {
+  discardAnalysis(req.params.id);
+  res.status(204).end();
+}
+
+export function getStylizeJob(req, res, next) {
+  try { res.setHeader('Cache-Control', 'no-store'); res.json(getJob(req.params.id)); }
+  catch (error) { next(error); }
+}
+
+export function cancelStylizeJob(req, res, next) {
+  try { res.json(cancelJob(req.params.id)); }
+  catch (error) { next(error); }
 }
 
 /** GET /api/video/stylize/:id/preview — inline streaming with Range support. */
