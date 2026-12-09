@@ -2,10 +2,8 @@ import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { launch, probeVideo } from './animationPipeline.js';
 import { suggestCharacters } from './characterPresets.js';
 import { HttpError } from '../middleware/errorHandler.js';
-import { frameTimeline } from './hdAnimation.js';
 
 const entries = new Map();
 let analyzing = false;
@@ -16,6 +14,10 @@ export async function analyzeUpload(inputPath, ffmpegPath) {
   const directory = mkdtempSync(join(tmpdir(), 'vidgrab-analysis-'));
   const path = join(directory, 'input');
   try {
+    const [{ launch, probeVideo }, { frameTimeline }] = await Promise.all([
+      import('./animationPipeline.js'),
+      import('./hdAnimation.js'),
+    ]);
     renameSync(inputPath, path);
     const signal = AbortSignal.timeout(60_000);
     const metadata = await probeVideo(path, { signal });
@@ -25,7 +27,7 @@ export async function analyzeUpload(inputPath, ffmpegPath) {
       const chunks = [];
       // Seek to a real frame, not beyond the final frame of a sparse/VFR clip.
       const target = timeline[0].pts + metadata.duration * fraction * 1e6;
-      const sample = timeline.findLast((frame) => frame.pts <= target) || timeline[0];
+      const sample = [...timeline].reverse().find((frame) => frame.pts <= target) || timeline[0];
       const process = launch(ffmpegPath, ['-v', 'error', '-nostdin', '-ss', String(Math.max(0, sample.pts - timeline[0].pts) / 1e6), '-i', path,
         '-map', `0:${metadata.videoIndex}`, '-frames:v', '1', '-vf', 'scale=64:64', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
       { signal, onStdout: (chunk) => chunks.push(chunk) });

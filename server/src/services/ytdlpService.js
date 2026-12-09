@@ -1,27 +1,47 @@
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, extname, join } from "node:path";
+import { promisify } from "node:util";
 import { HttpError } from "../middleware/errorHandler.js";
 import { resolveYtdlp, resolveFfmpeg } from "./ytdlpBootstrap.js";
 import { configureStylize } from "./stylizeService.js";
+import {
+  downloadYoutubeToDirectory,
+  fetchYoutubeInfo,
+  isYoutubeUrl,
+} from "./youtubeService.js";
 
 // These are populated by initYtdlp() before the server starts accepting requests.
 let YTDLP = process.env.YTDLP_PATH || "yt-dlp";
+let YTDLP_AVAILABLE = false;
 let FFMPEG = process.env.FFMPEG_PATH || "ffmpeg";
 let FFMPEG_AVAILABLE = false;
 let COOKIE_FILE = null; // resolved once at startup
+const executeFile = promisify(execFile);
 const DEFAULT_RENDER_COOKIE_FILE = "/etc/secrets/cookies.txt";
 const MAX_DURATION = Number(process.env.MAX_DURATION_SECONDS || 3600);
 
 /** Called once at server startup — resolves binary paths (downloads yt-dlp if needed). */
 export async function initYtdlp() {
-  YTDLP = await resolveYtdlp();
+  if (/^(1|true|yes)$/i.test((process.env.YTDLP_DISABLED || "").trim())) {
+    console.warn("[bootstrap] yt-dlp disabled; pure Node.js YouTube mode is enabled");
+  } else {
+    try {
+      YTDLP = await resolveYtdlp();
+      YTDLP_AVAILABLE = true;
+    } catch (err) {
+      console.warn(`[bootstrap] yt-dlp unavailable: ${err.message}`);
+      console.warn("[bootstrap] continuing with pure Node.js YouTube support");
+      if (/^(1|true|yes)$/i.test((process.env.YTDLP_REQUIRED || "").trim())) throw err;
+    }
+  }
   const ff = await resolveFfmpeg();
   FFMPEG = ff.path;
   FFMPEG_AVAILABLE = ff.available;
   if (!FFMPEG_AVAILABLE) {
-    throw new Error("ffmpeg is unavailable; reinstall server dependencies so ffmpeg-static is present");
+    if (process.env.FFMPEG_REQUIRED === "true") throw new Error("FFmpeg is required but unavailable on this server.");
+    console.warn("[bootstrap] ffmpeg is unavailable; video-only fallback mode is enabled");
   }
   configureStylize({ ffmpegPath: FFMPEG, ffmpegAvailable: FFMPEG_AVAILABLE });
 
@@ -72,6 +92,14 @@ export async function initYtdlp() {
       `[ytdlp] will use --cookies-from-browser ${browser} (local dev only)`,
     );
   }
+}
+
+export function getDownloaderStatus() {
+  return {
+    youtube: YTDLP_AVAILABLE ? "yt-dlp" : "youtubei.js",
+    ytdlpAvailable: YTDLP_AVAILABLE,
+    ffmpegAvailable: FFMPEG_AVAILABLE,
+  };
 }
 
 /**
@@ -126,6 +154,19 @@ function ytDlpFailureMessage(code, stderr, fallbackLength = 500) {
 /** Used by the stylize controller when given a URL — downloads to a temp file. */
 export async function downloadToFile(url, outputPath) {
   url = validateUrl(url);
+  if (isYoutubeUrl(url)) {
+    try {
+      const download = await downloadYoutubeToDirectory(url, dirname(outputPath));
+      if (download.path !== outputPath) renameSync(download.path, outputPath);
+      return outputPath;
+    } catch (err) {
+      if (!YTDLP_AVAILABLE) throw err;
+      console.warn(`[youtube] pure Node download failed; falling back to yt-dlp: ${err.message}`);
+    }
+  }
+  if (!YTDLP_AVAILABLE) {
+    throw new HttpError(503, "This provider requires yt-dlp, which is unavailable on this server.");
+  }
   return new Promise((resolve, reject) => {
     const args = [
       ...baseYtdlpArgs(),
@@ -258,29 +299,31 @@ function isWatermarkRemovable(url) {
   }
 }
 
-function mapFormats(formats = []) {
+export function mapFormats(formats = [], canMerge = false) {
   const byQuality = new Map();
   for (const f of formats) {
     if (!f.vcodec || f.vcodec === "none") continue;
+    const hasAudio = Boolean(f.acodec && f.acodec !== "none");
+    if (!hasAudio && !canMerge) continue;
     const height = f.height || 0;
     if (height < 240) continue;
-    const quality = `${height}p`;
-    const existing = byQuality.get(quality);
+    const existing = byQuality.get(height);
     const filesize = f.filesize || f.filesize_approx || 0;
-    if (!existing || filesize > (existing.filesize || 0)) {
-      byQuality.set(quality, {
-        id: f.format_id,
-        quality,
-        ext: f.ext || "mp4",
-        filesize,
-        hasAudio: f.acodec && f.acodec !== "none",
-        hasVideo: true,
-      });
+    const compatible = /^(?:avc[13]|h264)(?:\.|$)/i.test(f.vcodec);
+    if (!existing || (compatible && !existing.compatible) ||
+      (compatible === existing.compatible && filesize > existing.filesize)) {
+      byQuality.set(height, { source: f, hasAudio, filesize, compatible });
     }
   }
-  return Array.from(byQuality.values()).sort(
-    (a, b) => parseInt(a.quality) - parseInt(b.quality),
-  );
+  return [...byQuality.entries()].sort(([left], [right]) => left - right)
+    .map(([height, { source, hasAudio, filesize }]) => ({
+      id: source.format_id,
+      quality: `${height}p`,
+      ext: canMerge ? "mp4" : source.ext || "mp4",
+      filesize,
+      hasAudio,
+      hasVideo: true,
+    }));
 }
 
 function defaultAudioFormats() {
@@ -291,8 +334,7 @@ function defaultAudioFormats() {
   ];
 }
 
-export async function fetchInfo(rawUrl) {
-  const url = validateUrl(rawUrl);
+async function fetchYtdlpInfo(url) {
   const stdout = await runYtdlp([
     "-J",
     ...baseYtdlpArgs(),
@@ -314,6 +356,9 @@ export async function fetchInfo(rawUrl) {
     throw new HttpError(413, `Video too long (max ${MAX_DURATION}s)`);
   }
 
+  const formats = mapFormats(info.formats, FFMPEG_AVAILABLE);
+  if (!formats.length) throw new HttpError(502, "The provider did not return a supported video format.");
+  const hasAudio = info.formats?.some((format) => format.acodec && format.acodec !== "none");
   return {
     id: info.id,
     title: info.title || "Untitled",
@@ -321,55 +366,161 @@ export async function fetchInfo(rawUrl) {
     thumbnail: info.thumbnail || (info.thumbnails?.at(-1)?.url ?? null),
     duration: info.duration ?? null,
     platform: info.extractor_key?.toLowerCase() || null,
-    formats: mapFormats(info.formats),
-    audioFormats: defaultAudioFormats(),
+    formats,
+    audioFormats: FFMPEG_AVAILABLE && hasAudio ? defaultAudioFormats() : [],
     watermarkRemovable: isWatermarkRemovable(url),
     webpage_url: info.webpage_url || url,
     ffmpegAvailable: FFMPEG_AVAILABLE,
   };
 }
 
-export async function prepareDownload({ url, formatId, quality, audio, removeWatermark, maxBytes, maxDurationSeconds, directory: targetDirectory }) {
+export async function fetchInfo(rawUrl) {
+  const url = validateUrl(rawUrl);
+  const youtube = isYoutubeUrl(url);
+  if (YTDLP_AVAILABLE) {
+    try {
+      return withOutputFormats(await fetchYtdlpInfo(url));
+    } catch (err) {
+      if (!youtube || err.status !== 502) throw err;
+      console.warn(`[youtube] yt-dlp metadata unavailable; using YouTube.js: ${err.message}`);
+    }
+  } else if (!youtube) {
+    throw new HttpError(503, "This provider requires yt-dlp, which is unavailable on this server.");
+  }
+  return withOutputFormats(await fetchYoutubeInfo(url, { maxDurationSeconds: MAX_DURATION, audioAvailable: FFMPEG_AVAILABLE }));
+}
+
+function withOutputFormats(info) {
+  if (!FFMPEG_AVAILABLE) return info;
+  return {
+    ...info,
+    formats: info.formats.flatMap((format) => format.ext === "webm" ? [{ ...format, output: "webm" }] : [
+      format,
+      { ...format, ext: "webm", output: "webm", filesize: 0 },
+    ]),
+    audioFormats: info.audioFormats.length ? [
+      ...info.audioFormats,
+      { id: "m4a-192", bitrate: "192", ext: "m4a", output: "m4a", filesize: 0 },
+      { id: "wav", bitrate: null, ext: "wav", output: "wav", filesize: 0 },
+    ] : [],
+  };
+}
+
+function audioBitrate(quality) {
+  const bitrate = String(quality);
+  return ["128", "192", "320"].includes(bitrate) ? bitrate : "192";
+}
+
+async function prepareYoutubeFallback(url, directory, { formatId, quality, audio, output, maxBytes, maxDurationSeconds }) {
+  const download = await downloadYoutubeToDirectory(url, directory, {
+    formatId: audio ? null : formatId,
+    quality: audio ? null : quality,
+    maxBytes,
+    maxDurationSeconds: maxDurationSeconds || MAX_DURATION,
+  });
+  if (!audio) return { path: download.path, filename: `video-${Date.now()}.${download.ext}` };
+
+  const path = join(directory, `audio.${output}`);
+  const codec = { mp3: "libmp3lame", m4a: "aac", wav: "pcm_s16le" }[output];
+  const bitrate = output === "wav" ? [] : ["-b:a", `${audioBitrate(quality)}k`];
+  try {
+    await executeFile(FFMPEG, [
+      "-nostdin", "-v", "error", "-i", download.path, "-map", "0:a:0",
+      "-c:a", codec, ...bitrate, path,
+    ], { windowsHide: true });
+  } catch {
+    throw new HttpError(502, `Unable to convert the YouTube audio to ${output.toUpperCase()}.`);
+  }
+  return { path, filename: `audio-${Date.now()}.${output}` };
+}
+
+async function convertToWebm(download, directory) {
+  if (extname(download.path) === ".webm") return download;
+  const path = join(directory, "video.webm");
+  try {
+    await executeFile(FFMPEG, [
+      "-nostdin", "-v", "error", "-i", download.path,
+      "-map", "0:v:0", "-map", "0:a:0?",
+      "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-deadline", "good", "-cpu-used", "4",
+      "-c:a", "libopus", path,
+    ], { windowsHide: true });
+  } catch {
+    throw new HttpError(502, "Unable to convert the downloaded video to WebM.");
+  }
+  return { path, filename: `video-${Date.now()}.webm` };
+}
+
+export async function prepareDownload({ url, formatId, quality, audio, output, removeWatermark, maxBytes, maxDurationSeconds, directory: targetDirectory }) {
   url = validateUrl(url);
+  const youtube = isYoutubeUrl(url);
+  const allowedOutputs = audio ? ["mp3", "m4a", "wav"] : ["webm"];
+  if (output != null && !allowedOutputs.includes(output)) {
+    throw new HttpError(400, "Unsupported download output format.");
+  }
+  output ??= audio ? "mp3" : null;
 
   if (audio && !FFMPEG_AVAILABLE) {
-    throw new HttpError(
-      503,
-      "ffmpeg is required for MP3 conversion. Install it and restart the server.",
-    );
+    throw new HttpError(503, `FFmpeg is required for ${output.toUpperCase()} conversion on this server.`);
+  }
+  if (output === "webm" && !FFMPEG_AVAILABLE) {
+    throw new HttpError(503, "FFmpeg is required for WebM conversion on this server.");
+  }
+  if (!YTDLP_AVAILABLE && !youtube) {
+    throw new HttpError(503, "This provider requires yt-dlp, which is unavailable on this server.");
   }
 
+  const directory = targetDirectory || mkdtempSync(join(tmpdir(), "vidgrab-download-"));
+  const cleanup = () => {
+    try { rmSync(directory, { recursive: true, force: true }); } catch { /* ignore cleanup failure */ }
+  };
+  const options = { formatId, quality, audio, output, removeWatermark, maxBytes, maxDurationSeconds };
+
+  try {
+    let download;
+    if (YTDLP_AVAILABLE) {
+      try {
+        download = await prepareYtdlpDownload(url, directory, options);
+      } catch (err) {
+        if (!youtube || err.status !== 502) throw err;
+        console.warn(`[youtube] yt-dlp download unavailable; using YouTube.js: ${err.message}`);
+      }
+    }
+    download ??= await prepareYoutubeFallback(url, directory, options);
+    if (output === "webm") download = await convertToWebm(download, directory);
+    return { ...download, cleanup };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+async function prepareYtdlpDownload(url, directory, { formatId, quality, audio, output, removeWatermark, maxBytes, maxDurationSeconds }) {
   const args = [...baseYtdlpArgs()];
   if (maxBytes) args.push('--max-filesize', String(maxBytes));
   if (maxDurationSeconds) args.push('--match-filters', `duration <=? ${maxDurationSeconds} & !is_live`);
   if (FFMPEG_AVAILABLE) args.push("--ffmpeg-location", FFMPEG);
 
-  let filename;
-
   if (audio) {
-    const bitrate = ["128", "192", "320"].includes(String(quality))
-      ? String(quality)
-      : "192";
     args.push(
       "-f",
       "bestaudio/best",
       "-x",
       "--audio-format",
-      "mp3",
-      "--audio-quality",
-      `${bitrate}K`,
+      output,
     );
-    filename = `audio-${Date.now()}.mp3`;
+    if (output !== "wav") args.push("--audio-quality", `${audioBitrate(quality)}K`);
   } else {
     const wantsNoWatermark = removeWatermark && isWatermarkRemovable(url);
     let selector;
     if (wantsNoWatermark) {
       selector =
         "bv*[format_id^=play_addr]+ba/b[format_id^=play_addr]/bv*[format_id!*=download_addr]+ba/best";
+    } else if (formatId && /^[\w.-]+$/.test(String(formatId))) {
+      selector = FFMPEG_AVAILABLE
+        ? `${formatId}+bestaudio[ext=m4a]/${formatId}+bestaudio/${formatId}`
+        : String(formatId);
     } else if (!FFMPEG_AVAILABLE) {
       selector = "best[ext=mp4]/best";
-    } else if (formatId && /^[\w.-]+$/.test(String(formatId))) {
-      selector = `${formatId}+bestaudio/${formatId}/best`;
     } else if (quality) {
       const maxHeight = Number.parseInt(quality, 10);
       selector = Number.isFinite(maxHeight)
@@ -380,22 +531,13 @@ export async function prepareDownload({ url, formatId, quality, audio, removeWat
     }
     args.push("-f", selector);
     if (FFMPEG_AVAILABLE) {
-      args.push("--merge-output-format", "mp4", "--remux-video", "mp4");
+      if (output === "webm") args.push("--merge-output-format", "mkv");
+      else args.push("--merge-output-format", "mp4", "--remux-video", "mp4");
     }
-    filename = `video-${Date.now()}.mp4`;
   }
 
   args.push(url);
-  const directory = targetDirectory || mkdtempSync(join(tmpdir(), "vidgrab-download-"));
-  const cleanup = () => {
-    try { rmSync(directory, { recursive: true, force: true }); } catch { /* ignore cleanup failure */ }
-  };
-
-  try {
-    const path = await runYtdlpToFile(args, directory);
-    return { path, filename, cleanup };
-  } catch (err) {
-    cleanup();
-    throw err;
-  }
+  const path = await runYtdlpToFile(args, directory);
+  const filename = `${audio ? "audio" : "video"}-${Date.now()}${extname(path)}`;
+  return { path, filename };
 }

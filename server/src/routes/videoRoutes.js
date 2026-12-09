@@ -1,5 +1,10 @@
 import { Router } from 'express';
-import { getInfo, downloadStream } from '../controllers/videoController.js';
+import {
+  getInfo,
+  downloadStream,
+  prepareDownloadRequest,
+  downloadPreparedFile,
+} from '../controllers/videoController.js';
 import {
   uploadVideo,
   getStyles,
@@ -16,6 +21,8 @@ const router = Router();
 
 // Download/info
 router.post('/info', getInfo);
+router.post('/download/prepare', prepareDownloadRequest);
+router.get('/download/file/:token', downloadPreparedFile);
 router.get('/download', downloadStream);
 router.post('/download', downloadStream);
 

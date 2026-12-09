@@ -27,9 +27,9 @@ function releaseUrl() {
 }
 
 /** Returns true if `cmd --version` succeeds. Used to detect a binary on PATH. */
-function isOnPath(cmd) {
+function isOnPath(cmd, versionFlag = '--version') {
   try {
-    const r = spawnSync(cmd, ['--version'], { windowsHide: true, stdio: 'ignore' });
+    const r = spawnSync(cmd, [versionFlag], { windowsHide: true, stdio: 'ignore' });
     return r.status === 0;
   } catch {
     return false;
@@ -79,6 +79,13 @@ export async function installYtdlp({ force = false } = {}) {
     await downloadFile(url, partial);
     if (!IS_WIN) chmodSync(partial, 0o755);
     if (!isOnPath(partial)) throw new Error('Downloaded binary failed its version check');
+    // Some shared Windows hosts allow the verified download to execute but
+    // reject replacing or renaming an executable. Keep the validated download
+    // in place and use it directly on Windows.
+    if (IS_WIN) {
+      console.log(`[bootstrap] yt-dlp is ready at ${partial}`);
+      return partial;
+    }
     if (existsSync(LOCAL_BIN)) unlinkSync(LOCAL_BIN);
     renameSync(partial, LOCAL_BIN);
     console.log(`[bootstrap] yt-dlp installed at ${LOCAL_BIN}`);
@@ -131,7 +138,8 @@ export async function resolveYtdlp() {
  */
 export async function resolveFfmpeg() {
   const configured = process.env.FFMPEG_PATH || 'ffmpeg';
-  if (isOnPath(configured)) {
+  if (process.env.FFMPEG_DISABLED === 'true') return { path: configured, available: false };
+  if (isOnPath(configured, '-version')) {
     console.log(`[bootstrap] using ffmpeg from PATH (${configured})`);
     return { path: configured, available: true };
   }

@@ -6,7 +6,7 @@ services:
     rootDir: server
     buildCommand: npm ci && npm run prepare:ytdlp && npm run prepare:animation
     startCommand: npm start
-    healthCheckPath: /api/health
+    healthCheckPath: /api/vdownload
     autoDeployTrigger: commit
     envVars:
       - key: NODE_ENV
@@ -14,11 +14,15 @@ services:
       - key: HOST
         value: 0.0.0.0
       - key: CORS_ORIGIN
-        value: https://shailsoft.github.io,https://shailsoft-videodownloader.onrender.com,http://localhost:5173
+        value: https://download.gorakhpurwale.com,http://download.gorakhpurwale.com,https://shailsoft.github.io,https://shailsoft-videodownloader.onrender.com,http://localhost:5173
       - key: MAX_DURATION_SECONDS
         value: 3600
       - key: YTDLP_CHANNEL
         value: nightly
+      - key: YTDLP_REQUIRED
+        value: 'true'
+      - key: FFMPEG_REQUIRED
+        value: 'true'
       - key: NODE_VERSION
         value: 22.16.0
       - key: ONNXRUNTIME_NODE_INSTALL

@@ -11,12 +11,14 @@ import { fileURLToPath } from 'node:url';
 
 import videoRoutes from './routes/videoRoutes.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
-import { initYtdlp } from './services/ytdlpService.js';
+import { getDownloaderStatus, initYtdlp } from './services/ytdlpService.js';
 import { shutdownStylize } from './services/stylizeService.js';
 
 const app = express();
 const DEFAULT_PORT = 5050;
-const PORT = Number.parseInt(process.env.PORT || `${DEFAULT_PORT}`, 10);
+// IIS/iisnode supplies a Windows named pipe instead of a numeric TCP port.
+const portValue = process.env.PORT || `${DEFAULT_PORT}`;
+const PORT = portValue.startsWith('\\\\.\\pipe\\') ? portValue : Number.parseInt(portValue, 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const clientDist = process.env.CLIENT_DIST || join(__dirname, '..', '..', 'public');
@@ -26,6 +28,7 @@ app.use(helmet({
   // We stream binary downloads, so disable CSP defaults that could interfere.
   contentSecurityPolicy: false,
   crossOriginResourcePolicy: { policy: 'cross-origin' },
+  strictTransportSecurity: process.env.HTTP_ONLY !== 'true',
 }));
 app.use(compression());
 app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'));
@@ -88,11 +91,15 @@ app.use('/api/', rateLimit({
 }));
 
 // ----- Routes -----
-app.get('/api/health', (_req, res) => res.json({ ok: true, uptime: process.uptime() }));
+app.get('/api/vdownload', (_req, res) => res.json({
+  ok: true,
+  uptime: process.uptime(),
+  downloader: getDownloaderStatus(),
+}));
 app.use('/api/video', videoRoutes);
 
 // The production image contains the compiled React application. Serving it
-// from this process keeps browser requests and the API on one HTTPS origin.
+// from this process keeps browser requests and the API on the same origin.
 if (existsSync(join(clientDist, 'index.html'))) {
   app.use(express.static(clientDist, { index: false, maxAge: '1h' }));
   app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
@@ -107,7 +114,8 @@ app.use(errorHandler);
 // Bootstrap yt-dlp (and detect ffmpeg) BEFORE accepting requests.
 initYtdlp()
   .then(() => {
-    const server = app.listen(PORT, HOST, () => {
+    const listenOptions = typeof PORT === 'string' ? { path: PORT } : { port: PORT, host: HOST };
+    const server = app.listen(listenOptions, () => {
       // eslint-disable-next-line no-console
       console.log(`▶ VidGrab API listening on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
     });
