@@ -411,15 +411,17 @@ function audioBitrate(quality) {
   return ["128", "192", "320"].includes(bitrate) ? bitrate : "192";
 }
 
-async function prepareYoutubeFallback(url, directory, { formatId, quality, audio, output, maxBytes, maxDurationSeconds }) {
+async function prepareYoutubeFallback(url, directory, { formatId, quality, audio, maxBytes, maxDurationSeconds }) {
   const download = await downloadYoutubeToDirectory(url, directory, {
     formatId: audio ? null : formatId,
     quality: audio ? null : quality,
     maxBytes,
     maxDurationSeconds: maxDurationSeconds || MAX_DURATION,
   });
-  if (!audio) return { path: download.path, filename: `video-${Date.now()}.${download.ext}` };
+  return { path: download.path, filename: `video-${Date.now()}.${download.ext}` };
+}
 
+async function convertAudio(download, directory, output, quality) {
   const path = join(directory, `audio.${output}`);
   const codec = { mp3: "libmp3lame", m4a: "aac", wav: "pcm_s16le" }[output];
   const bitrate = output === "wav" ? [] : ["-b:a", `${audioBitrate(quality)}k`];
@@ -429,7 +431,7 @@ async function prepareYoutubeFallback(url, directory, { formatId, quality, audio
       "-c:a", codec, ...bitrate, path,
     ], { windowsHide: true });
   } catch {
-    throw new HttpError(502, `Unable to convert the YouTube audio to ${output.toUpperCase()}.`);
+    throw new HttpError(502, `Unable to convert the downloaded audio to ${output.toUpperCase()}.`);
   }
   return { path, filename: `audio-${Date.now()}.${output}` };
 }
@@ -486,6 +488,7 @@ export async function prepareDownload({ url, formatId, quality, audio, output, r
       }
     }
     download ??= await prepareYoutubeFallback(url, directory, options);
+    if (audio) download = await convertAudio(download, directory, output, quality);
     if (output === "webm") download = await convertToWebm(download, directory);
     return { ...download, cleanup };
   } catch (err) {
@@ -501,14 +504,7 @@ async function prepareYtdlpDownload(url, directory, { formatId, quality, audio, 
   if (FFMPEG_AVAILABLE) args.push("--ffmpeg-location", FFMPEG);
 
   if (audio) {
-    args.push(
-      "-f",
-      "bestaudio/best",
-      "-x",
-      "--audio-format",
-      output,
-    );
-    if (output !== "wav") args.push("--audio-quality", `${audioBitrate(quality)}K`);
+    args.push("-f", "bestaudio/best");
   } else {
     const wantsNoWatermark = removeWatermark && isWatermarkRemovable(url);
     let selector;
