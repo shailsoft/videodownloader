@@ -91,7 +91,7 @@ app.use('/api/', rateLimit({
 }));
 
 // ----- Routes -----
-app.get('/api/vdownload', (_req, res) => res.json({
+app.get(['/api/health', '/api/vdownload'], (_req, res) => res.json({
   ok: true,
   uptime: process.uptime(),
   downloader: getDownloaderStatus(),
