@@ -443,7 +443,8 @@ async function convertToWebm(download, directory) {
     await executeFile(FFMPEG, [
       "-nostdin", "-v", "error", "-i", download.path,
       "-map", "0:v:0", "-map", "0:a:0?",
-      "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-deadline", "good", "-cpu-used", "4",
+      "-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0",
+      "-deadline", "realtime", "-cpu-used", "7", "-threads", "2", "-row-mt", "1",
       "-c:a", "libopus", path,
     ], { windowsHide: true });
   } catch {
