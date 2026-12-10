@@ -27,9 +27,9 @@ test('maps only muxed formats and prefers MP4 at the same height', () => {
   const info = {
     streaming_data: {
       formats: [
-        { itag: 43, height: 360, mime_type: 'video/webm; codecs="vp8, vorbis"', has_video: true, has_audio: true, bitrate: 900, content_length: 20 },
-        { itag: 18, height: 360, mime_type: 'video/mp4; codecs="avc1, mp4a"', has_video: true, has_audio: true, bitrate: 500, content_length: 10 },
-        { itag: 22, height: 720, mime_type: 'video/mp4; codecs="avc1, mp4a"', has_video: true, has_audio: true, bitrate: 1000, content_length: 30 },
+        { itag: 43, height: 360, mime_type: 'video/webm; codecs="vp8, vorbis"', has_video: true, has_audio: true, bitrate: 900, content_length: 20, url: 'https://example.com/43' },
+        { itag: 18, height: 360, mime_type: 'video/mp4; codecs="avc1, mp4a"', has_video: true, has_audio: true, bitrate: 500, content_length: 10, url: 'https://example.com/18' },
+        { itag: 22, height: 720, mime_type: 'video/mp4; codecs="avc1, mp4a"', has_video: true, has_audio: true, bitrate: 1000, content_length: 30, url: 'https://example.com/22' },
         { itag: 999, height: 1080, mime_type: 'video/mp4', has_video: true, has_audio: false, bitrate: 2000 },
       ],
     },
@@ -42,11 +42,24 @@ test('maps only muxed formats and prefers MP4 at the same height', () => {
 });
 
 test('rejects a selected resolution when the fallback cannot deliver it', () => {
-  const stream = { itag: 18, height: 360, has_video: true, has_audio: true };
+  const stream = { itag: 18, height: 360, has_video: true, has_audio: true, url: 'https://example.com/18' };
   const info = { streaming_data: { formats: [stream] } };
   assert.equal(selectProgressiveFormat(info, { formatId: '18', quality: '360p' }), stream);
   assert.equal(selectProgressiveFormat(info, { formatId: '43', quality: '360p' }), stream);
   assert.throws(() => selectProgressiveFormat(info, { formatId: '137', quality: '1080p' }), { status: 422 });
+});
+
+test('offers adaptive YouTube video only when it can be paired with playable audio', () => {
+  const video = { itag: 136, height: 720, mime_type: 'video/mp4', has_video: true, url: 'https://example.com/136' };
+  const audio = { itag: 140, mime_type: 'audio/mp4', has_audio: true, url: 'https://example.com/140' };
+  const info = { streaming_data: { adaptive_formats: [video, audio] } };
+
+  assert.deepEqual(mapYoutubeFormats(info), []);
+  assert.deepEqual(mapYoutubeFormats(info, { allowAdaptive: true }), [
+    { id: '136', quality: '720p', ext: 'mp4', filesize: 0, hasAudio: false, hasVideo: true },
+  ]);
+  assert.deepEqual(mapYoutubeFormats({ streaming_data: { adaptive_formats: [video, { ...audio, drm_families: ['drm'] }] } }, { allowAdaptive: true }), []);
+  assert.deepEqual(mapYoutubeFormats({ streaming_data: { adaptive_formats: [video, { ...audio, url: undefined }] } }, { allowAdaptive: true }), []);
 });
 
 test('offers separate video streams when merging is available and prefers H.264 for the same resolution', () => {

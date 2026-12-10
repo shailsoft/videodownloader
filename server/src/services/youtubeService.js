@@ -89,30 +89,53 @@ export function isYoutubeUrl(rawUrl) {
 
 function extensionFor(format) {
   const type = String(format?.mime_type || '').split(';', 1)[0].toLowerCase();
-  if (type === 'video/webm') return 'webm';
+  if (type === 'video/webm' || type === 'audio/webm') return 'webm';
   if (type === 'video/3gpp') return '3gp';
+  if (type === 'audio/mp4') return 'm4a';
   return 'mp4';
 }
 
 function progressiveFormats(info) {
   return (info.streaming_data?.formats || []).filter(
-    (format) => format.has_video && format.has_audio && !format.drm_families?.length,
+    (format) => format.has_video && format.has_audio && hasDownloadUrl(format),
   );
 }
 
+function hasDownloadUrl(format) {
+  return !format.drm_families?.length && Boolean(format.url || format.signature_cipher || format.cipher);
+}
+
+function adaptiveFormats(info) {
+  return (info.streaming_data?.adaptive_formats || []).filter(hasDownloadUrl);
+}
+
+function preferredAudio(info) {
+  return adaptiveFormats(info).filter((format) => format.has_audio && !format.has_video).sort((left, right) => {
+    const preferredContainer = Number(extensionFor(right) === 'm4a') - Number(extensionFor(left) === 'm4a');
+    return preferredContainer || (right.bitrate || 0) - (left.bitrate || 0);
+  })[0];
+}
+
+function videoFormats(info, allowAdaptive) {
+  const formats = progressiveFormats(info);
+  if (!allowAdaptive || !preferredAudio(info)) return formats;
+  return formats.concat(adaptiveFormats(info).filter((format) => format.has_video && !format.has_audio));
+}
+
 function formatScore(format) {
-  const mp4 = extensionFor(format) === 'mp4' ? 1_000_000_000_000 : 0;
-  return mp4 + (format.bitrate || 0);
+  const mp4 = extensionFor(format) === 'mp4' ? 2_000_000_000_000 : 0;
+  const combined = format.has_audio ? 1_000_000_000_000 : 0;
+  return mp4 + combined + (format.bitrate || 0);
 }
 
 function videoHeight(format) {
   return Number(format.height) || Number.parseInt(format.quality_label, 10) || 0;
 }
 
-/** Map YouTube.js progressive streams to the frontend's existing API shape. */
-export function mapYoutubeFormats(info) {
+/** Map available YouTube streams to the frontend's existing API shape. */
+export function mapYoutubeFormats(info, { allowAdaptive = false } = {}) {
   const byHeight = new Map();
-  for (const format of progressiveFormats(info)) {
+  for (const format of videoFormats(info, allowAdaptive)) {
     const height = videoHeight(format);
     if (height < 1) continue;
     const current = byHeight.get(height);
@@ -124,9 +147,9 @@ export function mapYoutubeFormats(info) {
     .map(([height, format]) => ({
       id: String(format.itag),
       quality: `${height}p`,
-      ext: extensionFor(format),
+      ext: format.has_audio ? extensionFor(format) : 'mp4',
       filesize: format.content_length || 0,
-      hasAudio: true,
+      hasAudio: Boolean(format.has_audio),
       hasVideo: true,
     }));
 }
@@ -139,7 +162,11 @@ function checkDuration(info, maxDurationSeconds) {
 }
 
 export function selectProgressiveFormat(info, { formatId, quality } = {}) {
-  let formats = progressiveFormats(info);
+  return selectVideoFormat(info, { formatId, quality });
+}
+
+function selectVideoFormat(info, { formatId, quality, allowAdaptive } = {}) {
+  let formats = videoFormats(info, allowAdaptive);
   if (!formats.length) {
     throw new HttpError(422, 'YouTube did not provide a video stream containing both video and audio.');
   }
@@ -167,29 +194,46 @@ function upstreamError(error, action) {
   return new HttpError(502, `Unable to ${action} this YouTube video: ${detail}`);
 }
 
-async function loadYoutubeInfo(rawUrl) {
+async function loadYoutubeInfo(rawUrl, { allowAdaptive = false, audio = false, formatId, quality } = {}) {
   const id = extractYoutubeVideoId(rawUrl);
   if (!id) throw new HttpError(400, 'A valid YouTube video URL is required');
   try {
     const client = await getYoutubeClient();
-    // The default WEB client increasingly receives SABR-only responses with no
-    // ordinary formats. ANDROID still exposes progressive MP4 streams that can
-    // be saved directly by Node without ffmpeg or a native downloader binary.
-    return await client.getBasicInfo(id, {
-      client: (process.env.YOUTUBE_CLIENT || 'ANDROID').trim(),
-    });
+    const configuredClient = process.env.YOUTUBE_CLIENT?.trim();
+    let info = await client.getBasicInfo(id, { client: configuredClient || 'ANDROID' });
+    const canDownload = (response) => {
+      if (audio) return Boolean(preferredAudio(response) || progressiveFormats(response).length);
+      const formats = videoFormats(response, allowAdaptive);
+      if (!formatId) return formats.length > 0 || Boolean(preferredAudio(response));
+      return formats.some((format) => String(format.itag) === String(formatId) || videoHeight(format) === Number.parseInt(quality, 10));
+    };
+    if (!configuredClient && allowAdaptive && !canDownload(info)) {
+      // Some Android responses list formats without direct URLs. The iOS
+      // client can return separate audio and video tracks for the same video.
+      try {
+        const iosInfo = await client.getBasicInfo(id, { client: 'IOS' });
+        if (iosInfo.playability_status?.status === 'OK' && canDownload(iosInfo)) info = iosInfo;
+      } catch {
+        // Preserve the Android result if iOS playback is unavailable.
+      }
+    }
+    if (info.playability_status?.status === 'LOGIN_REQUIRED') {
+      throw new HttpError(502, 'YouTube requires sign-in for this server to access the video.');
+    }
+    return info;
   } catch (error) {
     throw upstreamError(error, 'read');
   }
 }
 
 export async function fetchYoutubeInfo(rawUrl, { maxDurationSeconds = 0, audioAvailable = false } = {}) {
-  const info = await loadYoutubeInfo(rawUrl);
+  const info = await loadYoutubeInfo(rawUrl, { allowAdaptive: audioAvailable });
   checkDuration(info, maxDurationSeconds);
   const basic = info.basic_info || {};
   const thumbnails = basic.thumbnail || [];
-  const formats = mapYoutubeFormats(info);
-  if (!formats.length) {
+  const formats = mapYoutubeFormats(info, { allowAdaptive: audioAvailable });
+  const hasAudio = audioAvailable && (formats.length > 0 || preferredAudio(info));
+  if (!formats.length && !hasAudio) {
     throw new HttpError(422, 'YouTube did not provide a downloadable video stream for this URL.');
   }
 
@@ -201,7 +245,7 @@ export async function fetchYoutubeInfo(rawUrl, { maxDurationSeconds = 0, audioAv
     duration: basic.duration ?? null,
     platform: 'youtube',
     formats,
-    audioFormats: audioAvailable ? [
+    audioFormats: hasAudio ? [
       { id: 'mp3-128', bitrate: '128', ext: 'mp3', filesize: 0 },
       { id: 'mp3-192', bitrate: '192', ext: 'mp3', filesize: 0 },
       { id: 'mp3-320', bitrate: '320', ext: 'mp3', filesize: 0 },
@@ -246,20 +290,16 @@ function toNodeReadable(webStream) {
   })());
 }
 
-/** Download the best matching muxed stream using only Node.js (no child process). */
-export async function downloadYoutubeToDirectory(rawUrl, directory, options = {}) {
-  const info = await loadYoutubeInfo(rawUrl);
-  checkDuration(info, options.maxDurationSeconds || 0);
-  const format = selectProgressiveFormat(info, options);
-  const maxBytes = Number(options.maxBytes) || 0;
+async function downloadYoutubeStream(info, directory, format, maxBytes, basename) {
   if (maxBytes > 0 && format.content_length > maxBytes) {
     throw new HttpError(413, `The source exceeds the ${maxBytes} byte size limit.`);
   }
 
   const ext = extensionFor(format);
-  const outputPath = join(directory, `download.${ext}`);
+  const outputPath = join(directory, `${basename}.${ext}`);
   try {
-    const webStream = await info.download({ itag: format.itag });
+    const type = format.has_video && format.has_audio ? 'video+audio' : format.has_audio ? 'audio' : 'video';
+    const webStream = await info.download({ itag: format.itag, type });
     const source = toNodeReadable(webStream);
     if (maxBytes > 0) {
       await pipeline(source, new SizeLimit(maxBytes), createWriteStream(outputPath));
@@ -271,4 +311,18 @@ export async function downloadYoutubeToDirectory(rawUrl, directory, options = {}
     throw upstreamError(error, 'download');
   }
   return { path: outputPath, ext, format };
+}
+
+/** Save the selected YouTube stream and any separate audio track. */
+export async function downloadYoutubeToDirectory(rawUrl, directory, options = {}) {
+  const info = await loadYoutubeInfo(rawUrl, options);
+  checkDuration(info, options.maxDurationSeconds || 0);
+  const maxBytes = Number(options.maxBytes) || 0;
+  const audioFormat = options.allowAdaptive ? preferredAudio(info) : undefined;
+  const format = (options.audio && audioFormat) || selectVideoFormat(info, options);
+  const download = await downloadYoutubeStream(info, directory, format, maxBytes, 'download');
+  if (format.has_audio || !audioFormat) return download;
+
+  const audio = await downloadYoutubeStream(info, directory, audioFormat, maxBytes, 'soundtrack');
+  return { ...download, audioPath: audio.path };
 }

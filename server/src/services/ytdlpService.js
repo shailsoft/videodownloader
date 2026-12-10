@@ -415,9 +415,23 @@ async function prepareYoutubeFallback(url, directory, { formatId, quality, audio
   const download = await downloadYoutubeToDirectory(url, directory, {
     formatId: audio ? null : formatId,
     quality: audio ? null : quality,
+    audio,
+    allowAdaptive: FFMPEG_AVAILABLE,
     maxBytes,
     maxDurationSeconds: maxDurationSeconds || MAX_DURATION,
   });
+  if (download.audioPath) {
+    const path = join(directory, "merged.mp4");
+    try {
+      await executeFile(FFMPEG, [
+        "-nostdin", "-v", "error", "-i", download.path, "-i", download.audioPath,
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", path,
+      ], { windowsHide: true });
+    } catch {
+      throw new HttpError(502, "Unable to merge the downloaded YouTube video and audio.");
+    }
+    return { path, filename: `video-${Date.now()}.mp4` };
+  }
   return { path: download.path, filename: `video-${Date.now()}.${download.ext}` };
 }
 
